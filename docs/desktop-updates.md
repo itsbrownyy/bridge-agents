@@ -17,7 +17,7 @@ Generate a Tauri key pair once with `npm run tauri -- signer generate --write-ke
 | Secret   | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Required only for a password-protected key                   |
 | Variable | `BRIDGE_UPDATE_URL`                  | Optional HTTPS static feed override ending in `/latest.json` |
 
-Leave the URL unset for [the GitHub feed](https://github.com/itsbrownyy/bridge-agents/releases/latest/download/latest.json). No additional host or token is needed. A `vX.Y.Z` tag push or dispatch for an existing tag with **publish** selected creates the latest release. A dispatch without **publish** stages artifacts only. Pull requests always build unsigned. If either required setting is missing, the workflow logs a notice and builds installers without updates. **An unsigned latest release interrupts the GitHub feed for existing users.**
+Leave the URL unset for [the GitHub feed](https://github.com/itsbrownyy/bridge-agents/releases/latest/download/latest.json). No additional host or token is needed. A `vX.Y.Z` tag push or dispatch for an existing tag with **publish** selected creates the latest release. A dispatch without **publish** stages artifacts only. Pull requests always build unsigned. If either required setting is missing, the workflow logs a notice and builds installers without updates. **An unsigned latest release interrupts the GitHub feed for existing users.** GitHub excludes prereleases from Latest. A versioned feed on a prerelease alone cannot reach installations that check the default URL.
 
 The signed workflow output includes `desktop-update-feed`. Its `latest.json` embeds the Tauri signatures and points directly to flat assets under `releases/download/vX.Y.Z/`. Each Mac architecture has its own `.app.tar.gz`. Linux uses the versioned installer AppImage. The release also includes detached `.sig` files. See the [release checklist](release-checklist.md) for verification.
 
@@ -46,3 +46,16 @@ node scripts/releases/desktop.mjs manifest artifacts/desktop-feed \
 ## Optional hybrid signatures
 
 Set variable `BRIDGE_PQ_UPDATE_PUBKEY` and secret `BRIDGE_PQ_SIGNING_KEY` together to add Ed25519 + ML-DSA-65 verification. Builds embedding this key require the second signature for all future updates. See [Post-quantum cryptography](security/post-quantum.md).
+
+## Local signed update smoke test
+
+On x86_64 Linux, install the desktop build prerequisites, run `npm ci`, and build an AppImage once so Tauri caches `linuxdeploy-plugin-appimage.AppImage`. From the repository root run the following with a writable, executable temporary directory.
+
+```sh
+export CARGO_BUILD_JOBS=2
+node scripts/releases/update-smoke.mjs
+```
+
+The script generates a disposable key and two tiny AppImages. It signs the new image and a fixture archive for each Mac architecture with the Tauri CLI, then uses the release scripts to produce the updater configuration and feed. Only the temporary test configuration allows HTTP on loopback. The test checks the signed version and corrupt bytes, replaces the old AppImage through Tauri and restarts it in extract-and-run mode. Success requires the new AppImage to write a marker. The Rust test process exits during restart, so use the script's exit status.
+
+The Mac checks verify the downloads and exercise the archive layout and executable permissions after stripping the bundle root. They use shell fixtures. Run the actual bundle swap, launch and Gatekeeper checks on macOS. A published feed and the full Bridge GUI still need a release smoke test.

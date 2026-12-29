@@ -22,6 +22,8 @@ on:
     paths:
       - .github/workflows/release-unsigned.yml
       - scripts/releases/desktop.mjs
+      - scripts/releases/update-smoke.mjs
+      - apps/bridge/src-tauri/src/update_smoke.rs
 
 permissions:
   contents: read
@@ -127,6 +129,11 @@ jobs:
           else
             npm run tauri -- build --bundles deb,appimage --target x86_64-unknown-linux-gnu "${config[@]}"
           fi
+      - name: Verify local signed update and AppImage restart
+        if: runner.os == 'Linux'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: node scripts/releases/update-smoke.mjs
       - name: Add hybrid signatures
         if: needs.mode.outputs.signed == 'true' && vars.BRIDGE_PQ_UPDATE_PUBKEY != ''
         shell: bash
@@ -282,3 +289,17 @@ jobs:
             --title "Bridge $RELEASE_TAG ($TITLE_SUFFIX)" \
             --notes-file "$notes" \
             --latest
+      - name: Check the public updater URL serves the staged feed
+        if: needs.mode.outputs.signed == 'true'
+        run: |
+          # A prerelease can have a perfectly good versioned feed while Latest still
+          # points to an older release. Custom feeds are uploaded separately.
+          if [ -d feed/releases ]; then exit 0; fi
+          url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json"
+          for attempt in {1..6}; do
+            if curl --fail --silent --show-error --location --max-time 30 "$url" -o latest.json &&
+              cmp -s feed/latest.json latest.json; then exit 0; fi
+            sleep 10
+          done
+          echo "::error::Published $RELEASE_TAG but $url does not serve its feed. Check GitHub Latest and prerelease status."
+          exit 1

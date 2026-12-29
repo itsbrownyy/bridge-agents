@@ -239,7 +239,7 @@ export class AcpProvider implements AgentProvider {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: this.options.clientInfo ?? { name: 'bridge', version: '0.5.0' },
+          clientInfo: this.options.clientInfo ?? { name: 'bridge', version: '0.5.1' },
         },
         TIMEOUTS.initialize,
       )) as InitializeResult;
