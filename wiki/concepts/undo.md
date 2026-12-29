@@ -10,7 +10,7 @@ Bridge Native records the before and after versions for checkpointed `fs.write` 
 
 Undo checks every recorded path before restoring any file. If a file has changed since the step, Undo reports a conflict and leaves all files alone. Otherwise it restores previous versions and removes files created by the step.
 
-Shell commands, Python and browser downloads can change untracked paths, so those steps report why Undo is unavailable. Older checkpoints without file versions cannot be restored by the v0.3.1 runtime. Without Git installed, Bridge Native memory still works, but per-step Undo is limited and Bridge shows a warning.
+Shell, Python, browser, desktop and MCP tools can change untracked files. Steps using them cannot be undone. If a tool is using the workspace, retry Undo once it finishes. File writes wait for the workspace and you can stop a waiting turn. Older checkpoints without file versions cannot be restored by the v0.3.1 runtime. Without Git installed, Bridge Native memory still works, but per-step Undo is limited and Bridge shows a warning.
 
 ## Other kinds of undo
 

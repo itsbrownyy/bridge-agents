@@ -417,6 +417,7 @@ async fn sign_ins_persist_and_uploads_downloads_go_through_the_gate() {
         "a protected file can't be uploaded: {}",
         content(&res[3])
     );
+    assert!(res[4]["undoError"].as_str().unwrap().contains("browser"));
     let dl = returned(&res[4]);
     assert!(
         dl[0].as_str().unwrap().contains("download: data.csv"),

@@ -10,6 +10,7 @@ Bridge Native reads a small set of commands from the start of a message. Bridge'
 | --- | --- |
 | `/compact [what to keep]` | Leaves out every earlier turn now, with a summary, and tells you what it saved. |
 | `/plan <task>` | Ask the agent to inspect the task and save a checklist (v0.3.1 and later). |
+| `/plan off` | Leave plan mode without approving or running the plan (v0.5.1 and later). |
 | `/approve [notes]` | Approve the saved checklist and let the agent proceed with optional instructions (v0.3.1 and later). |
 
 Any other message that starts with `/` (for example `/etc/hosts is …`) is an ordinary message.
@@ -48,8 +49,10 @@ Plan mode and history search arrived in v0.3.1. A runtime from v0.3.0 treats `/p
 ### Plan and approve a task
 
 1. Wait for the current reply to finish or stop it. In Bridge, send `/plan Add tests for the CSV importer`. In the terminal, use `bridge chat --plan "Add tests for the CSV importer"`.
-2. Review the checklist. The agent can inspect files, fetch and search the web, read memory, skills and history, and update its checklist. It cannot edit workspace files, run shell or Python commands, send external requests that change data or delegate work. Follow-ups, **Stop** and restarting the runtime leave plan mode active.
+2. Review the checklist. The agent can inspect files, fetch and search the web, read memory, skills and history, and update its checklist. In v0.5.1, `sh` can inspect with `pwd`, `ls [directory]` and `cat file` using simple paths and no options. It cannot edit workspace files, launch a shell or Python, send external requests that change data or delegate work. Follow-ups, **Stop** and restarting the runtime leave plan mode active.
 3. When the agent is idle, send `/approve` in the same conversation, optionally with notes such as `/approve Start with empty files`. In the terminal, use `bridge chat "/approve"`. This approves the current saved version and ends plan mode. If the agent only described a plan in prose, ask it to save at least one step with `plan.set` first.
+
+To leave without approving, wait for the reply to finish or stop it. Send `/plan off` on its own. The next message starts an ordinary turn.
 
 Only messages you send through Bridge or `bridge chat` can start or approve a plan. The agent can keep a task list in any mode with `plan.set`, `plan.add`, `plan.done` and `plan.get`. The agent calls these tools in code cells. `bridge chat` prints checklist updates.
 

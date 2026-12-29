@@ -74,6 +74,8 @@ test('device billing, signed lifecycle and delayed deliveries', async (t) => {
   assert.equal((await summary()).plan, 'free');
   const checkout = () => request('billing/checkout', { plan: 'starter' });
   assert.equal((await checkout()).status, 200);
+  assert.equal((await summary()).plan, 'free');
+  assert.equal((await summary()).pending, 'starter');
   const fields = calls.at(-1)[1];
   assert.equal(fields.get('customer'), sub.customer);
   assert.equal(fields.get('line_items[0][price]'), 'p1');
@@ -82,11 +84,13 @@ test('device billing, signed lifecycle and delayed deliveries', async (t) => {
   assert.equal(fields.has('payment_method_types'), false);
   assert.equal((await request('billing/checkout', { plan: 'max' })).status, 409);
   let count = 0;
-  const send = (type, id = 'evt_' + ++count, time = now, key = secret) => {
+  const send = (type, id = 'evt_' + ++count, time = now, key = secret, livemode = false) => {
     const object = type.startsWith('customer.')
       ? sub
-      : { customer: sub.customer, subscription: sub.id };
-    const body = { type, id, data: { object } };
+      : type.startsWith('invoice.')
+        ? { customer: sub.customer, parent: { subscription_details: { subscription: sub.id } } }
+        : { customer: sub.customer, subscription: sub.id };
+    const body = { type, id, livemode, data: { object } };
     const sig = createHmac('sha256', key)
       .update(time + '.' + JSON.stringify(body))
       .digest('hex');
@@ -95,6 +99,9 @@ test('device billing, signed lifecycle and delayed deliveries', async (t) => {
   const completed = 'checkout.session.completed';
   assert.equal((await send(completed, 'bad', now, 'wrong')).status, 400);
   assert.equal((await send(completed, 'old', now - 400)).status, 400);
+  assert.equal((await send(completed, 'live', now, secret, true)).status, 400);
+  assert.equal((await send(completed, 'unknown', now, secret, null)).status, 400);
+  assert.equal((await summary()).plan, 'free');
   assert.equal((await send(completed, 'evt')).status, 200);
   const before = calls.length;
   assert.equal((await send(completed, 'evt')).status, 200);

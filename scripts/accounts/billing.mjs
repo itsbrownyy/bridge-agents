@@ -148,7 +148,8 @@ export function billingAPI(first, env, request) {
         return error(405, 'Method not allowed');
       if (hook) {
         const event = await verified(body, signature, secret);
-        if (!event?.id || event.livemode) return error(400, 'Invalid Stripe signature or event');
+        if (!event?.id || event.livemode !== false)
+          return error(400, 'Invalid Stripe signature or event');
         if (
           events.includes(event.type) &&
           !(await first('SELECT id FROM billing_events WHERE id=?', event.id))

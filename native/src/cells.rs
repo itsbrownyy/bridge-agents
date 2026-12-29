@@ -92,7 +92,7 @@ fn describe_error(ctx: &Ctx<'_>, err: rquickjs::Error) -> String {
         .unwrap_or_else(|| "uncaught exception".into())
 }
 
-/// Runs a cell. `paused` holds milliseconds spent waiting for you (approvals, undo windows),
+/// Runs a cell. `paused` holds milliseconds spent waiting on approvals, undo windows and workspace locks,
 /// which don't count against `timeout`.
 pub fn run(code: &str, host: Host, timeout: Duration, paused: Arc<AtomicU64>) -> CellResult {
     let started = Instant::now();

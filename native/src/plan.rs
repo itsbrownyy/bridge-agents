@@ -2,11 +2,11 @@
 //!
 //! `/plan <task>` (typed by the user in Bridge or `bridge chat`, never sent by another agent)
 //! puts a conversation in plan mode: the agent may only look (an explicit list of inspection
-//! functions) and write its plan with `plan.set`. Everything else is refused, including `sh`,
+//! functions) and write its plan with `plan.set`. Everything else is refused, including arbitrary shell,
 //! `py`, sub-agents, routines, the browser and the desktop. The mode is derived from durable
 //! journal events, so it holds through steers, stops and restarts, and nothing a cell does can
-//! turn it off. `/approve` ends it: it records which plan version the user approved, and the
-//! next message tells the agent to carry that plan out.
+//! turn it off. `/plan off` leaves without approval. `/approve` records which version the user
+//! approved and tells the agent to carry that plan out.
 //!
 //! The task list (`plan.set/add/done/get`) works in every mode. Each change is a durable
 //! `plan.updated {steps: [{text, done}], v, estimate}` event; `estimate` is the size of the
@@ -58,7 +58,7 @@ pub fn refusal(name: &str) -> String {
 }
 
 /// The note that leads a message sent in plan mode (on the message, so the cached prefix stays).
-pub const MODE_NOTE: &str = "[Plan mode: only look. Reading files, web.fetch/search and memory, skills and history reads work; writes, sh, py, sub-agents and other changes are refused. Save your plan with plan.set([...steps]) and explain it; the user approves it with /approve.]";
+pub const MODE_NOTE: &str = "[Plan mode: only look. Reading files, web.fetch/search and memory, skills and history reads work; sh accepts only pwd, ls [directory] or cat file with simple paths and no options. Writes, py, sub-agents and other changes are refused. Save your plan with plan.set([...steps]) and explain it; the user approves it with /approve.]";
 
 /// Kinds that switch plan mode on (`plan.mode {on: true}`) or off (`plan.mode {on: false}`,
 /// `plan.approved`).
@@ -199,6 +199,7 @@ pub fn grew_past_estimate(plan: &Value) -> bool {
 pub enum Command {
     /// `/plan <task>`
     Plan(String),
+    Off,
     /// `/approve [message]`
     Approve(String),
 }
@@ -214,7 +215,13 @@ pub fn command(text: &str) -> Option<Command> {
         Some(rest.trim().to_string())
     };
     word("/plan")
-        .map(Command::Plan)
+        .map(|task| {
+            if task == "off" {
+                Command::Off
+            } else {
+                Command::Plan(task)
+            }
+        })
         .or_else(|| word("/approve").map(Command::Approve))
 }
 
@@ -293,6 +300,11 @@ mod tests {
         );
         assert_eq!(command("/approve"), Some(Command::Approve(String::new())));
         assert_eq!(command("/planet"), None);
+        assert_eq!(command(" /plan off  "), Some(Command::Off));
+        assert_eq!(
+            command("/plan off grid"),
+            Some(Command::Plan("off grid".into()))
+        );
         assert_eq!(command("/etc/hosts is broken"), None);
         assert!(allowed("fs.read", &[]));
         assert!(allowed("memory.profile", &[]));

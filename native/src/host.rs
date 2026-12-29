@@ -50,7 +50,7 @@ pub struct Effects {
     pub desktop: Option<Arc<crate::desktop::Desktops>>,
     /// Only reading and fetching are allowed (the learner's skill tests).
     pub read_only: bool,
-    /// The conversation is in plan mode: only the inspection functions in `plan::allowed` run.
+    /// The conversation is in plan mode. Only inspection calls and plan edits run.
     pub plan_only: bool,
 }
 
@@ -559,7 +559,11 @@ impl CellHost {
         change: impl FnOnce() -> Result<Value>,
     ) -> Result<Value> {
         let cp = self.checkpoints()?;
-        let _workspace = cp.lock_workspace(true)?;
+        let waiting = Instant::now();
+        let _workspace = cp.lock_workspace(Some(&self.fx.cancel))?;
+        self.fx
+            .paused
+            .fetch_add(waiting.elapsed().as_millis() as u64, Ordering::SeqCst);
         anyhow::ensure!(!*self.fx.cancel.borrow(), "the turn was stopped");
         anyhow::ensure!(
             self.gate.write_path(raw)? == path,
@@ -749,6 +753,17 @@ impl CellHost {
         Ok(json!({ "status": status, "body": text }))
     }
 
+    // Keep Undo out of active tool calls, including nested actions and MCP aliases.
+    // Their writes cannot be attributed to a single fs.write/edit checkpoint.
+    fn external_tool(&self, name: &str, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        let _workspace = self.checkpoints()?.lock_command()?;
+        anyhow::ensure!(!*self.fx.cancel.borrow(), "the turn was stopped");
+        self.undo_unavailable(format!(
+            "{name} can change files outside the step's tracked writes"
+        ));
+        run()
+    }
+
     fn call_mcp(&self, server: &str, tool: &str, args: Value) -> Result<Value> {
         let config = crate::mcp::load(&self.fx.home)?;
         let sv = config
@@ -769,7 +784,9 @@ impl CellHost {
             &format!("{server}.{tool}"),
             &format!("Use {tool} on {server}"),
         )?;
-        let result = self.fx.mcp.call(&self.fx.home, server, tool, args);
+        let result = self.external_tool("MCP", || {
+            self.fx.mcp.call(&self.fx.home, server, tool, args)
+        });
         if !sv.trusted {
             self.taint(&format!("mcp {server}"))?;
         }
@@ -945,9 +962,6 @@ impl CellHost {
                 let gk = self.gk.clone();
                 let expect = opts["expect"].clone();
                 let r = self.block(b.act(tab(1), &actions, &expect, &gk))?;
-                if !r.downloads.is_empty() {
-                    self.undo_unavailable("browser downloads can continue after the step");
-                }
                 if r.navigated {
                     self.taint(&r.url)?;
                 }
@@ -2380,6 +2394,57 @@ impl CellHost {
             .map_err(|e| self.scrub(format!("{e:#}")))
     }
 
+    // Interpret a small read-only subset directly. Never pass plan input to a shell,
+    // even when the OS sandbox is unavailable. Reuse the same gate and read policy.
+    fn plan_inspection(&self, args: &[Value]) -> Result<Value> {
+        let refuse = || {
+            anyhow!(
+                "plan mode: sh accepts only pwd, ls [directory] or cat file with simple paths and no options"
+            )
+        };
+        let [command] = args else {
+            return Err(refuse());
+        };
+        let command = command.as_str().ok_or_else(refuse)?;
+        if !command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
+        {
+            return Err(refuse());
+        }
+        let words: Vec<_> = command.split_ascii_whitespace().collect();
+        let out = match words.as_slice() {
+            ["pwd"] => {
+                let path = self.gate.read_path(".")?;
+                self.authorize(
+                    Effect::Read,
+                    &path.to_string_lossy(),
+                    "Read working directory",
+                )?;
+                format!("{}\n", path.display())
+            }
+            ["ls"] | ["ls", _] if !words.get(1).is_some_and(|p| p.starts_with('-')) => {
+                let names = self.dispatch("fs.list", &[json!(words.get(1).unwrap_or(&"."))])?;
+                let mut out = String::new();
+                for name in names.as_array().unwrap().iter().filter_map(Value::as_str) {
+                    if !name.starts_with('.') {
+                        out.push_str(name.trim_end_matches('/'));
+                        out.push('\n');
+                    }
+                }
+                out
+            }
+            ["cat", file] if !file.starts_with('-') => {
+                let path = self.gate.read_path(file)?;
+                self.authorize(Effect::Read, &path.to_string_lossy(), "Read a file")?;
+                anyhow::ensure!(path.is_file(), "cat requires a regular file");
+                std::fs::read_to_string(path)?
+            }
+            _ => return Err(refuse()),
+        };
+        Ok(json!({"code": 0, "out": out, "err": ""}))
+    }
+
     fn dispatch(&self, name: &str, a: &[Value]) -> Result<Value> {
         anyhow::ensure!(!*self.fx.cancel.borrow(), "the turn was stopped");
         let s = |i: usize| -> Result<String> {
@@ -2390,6 +2455,9 @@ impl CellHost {
         };
         let opt = |i: usize, key: &str| a.get(i).and_then(|o| o.get(key)).cloned();
         // Plan mode is deny-by-default: only the listed inspection functions run.
+        if self.fx.plan_only && name == "sh" {
+            return self.plan_inspection(a);
+        }
         if self.fx.plan_only && !crate::plan::allowed(name, a) {
             bail!("{}", crate::plan::refusal(name));
         }
@@ -3025,8 +3093,8 @@ impl CellHost {
                     }
                 }
             }
-            name if name.starts_with("browser.") => self.browser(name, a),
-            name if name.starts_with("desktop.") => self.desktop(name, a),
+            name if name.starts_with("browser.") => self.external_tool("browser", || self.browser(name, a)),
+            name if name.starts_with("desktop.") => self.external_tool("desktop", || self.desktop(name, a)),
             name if name.starts_with("agent.") => self.agents(name, a),
             "mcp.call" => self.call_mcp(&s(0)?, &s(1)?, a.get(2).cloned().unwrap_or(Value::Null)),
             other => {

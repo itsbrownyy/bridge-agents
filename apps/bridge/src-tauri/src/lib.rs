@@ -1022,14 +1022,14 @@ const PQ_UPDATE_PUBKEY: Option<&str> = match option_env!("BRIDGE_PQ_UPDATE_PUBKE
     _ => None,
 };
 
-/// Verifies the hybrid signature the release feed carries for the platform entry whose download URL
-/// is the one being installed (`platforms.<key>.pqSignature` in `latest.json`). The platform key and
+/// Verifies the hybrid signature for the current platform and download. The platform key and
 /// version are part of the signed statement, so a signature cannot be moved to another platform or
 /// release.
 #[cfg(desktop)]
 fn verify_pq_update(
     public_key: &str,
     version: &str,
+    target: &str,
     download_url: &Url,
     manifest: &Value,
     bytes: &[u8],
@@ -1037,20 +1037,47 @@ fn verify_pq_update(
     let refuse = |why: &str| format!("Update refused: {why}");
     let key = bridge_pqsig::PublicKey::decode(public_key)
         .map_err(|_| refuse("this build has an invalid post-quantum update key"))?;
-    let (target, entry) = manifest["platforms"]
-        .as_object()
-        .and_then(|platforms| {
-            platforms
-                .iter()
-                .find(|(_, entry)| entry["url"].as_str() == Some(download_url.as_str()))
-        })
-        .ok_or_else(|| refuse("the release feed does not list this download"))?;
+    let entry = &manifest["platforms"][target];
+    if entry["url"].as_str() != Some(download_url.as_str()) {
+        return Err(refuse(
+            "the release feed does not list this download for this platform",
+        ));
+    }
     let signature = entry["pqSignature"]
         .as_str()
         .ok_or_else(|| refuse("the release has no post-quantum signature"))?;
     key.verify(version, target, bytes, signature)
         .map_err(|_| refuse("the post-quantum signature does not verify"))
 }
+
+#[cfg(desktop)]
+async fn install_update(
+    update: &tauri_plugin_updater::Update,
+    pq_key: Option<&str>,
+) -> Result<(), String> {
+    // Tauri checks the signed version and package before we check the optional hybrid signature.
+    let bytes = update
+        .download(|_, _| {}, || {})
+        .await
+        .map_err(|_| "Update could not be downloaded or signature-verified".to_string())?;
+    if let Some(key) = pq_key {
+        let target = tauri_plugin_updater::target().ok_or("Unsupported update platform")?;
+        verify_pq_update(
+            key,
+            &update.version,
+            &target,
+            &update.download_url,
+            &update.raw_json,
+            &bytes,
+        )?;
+    }
+    update
+        .install(&bytes)
+        .map_err(|_| "Update could not be installed".to_string())
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod update_smoke;
 
 #[tauri::command]
 async fn desktop_update(
@@ -1091,27 +1118,7 @@ async fn desktop_update(
             if INSTALLING.swap(true, Ordering::AcqRel) {
                 return Err("An update is already installing.".into());
             }
-            // `download` verifies the Tauri (Ed25519/minisign) signature. A build that embeds a
-            // post-quantum public key then also requires the hybrid Ed25519 + ML-DSA-65 signature
-            // over the same bytes before anything is installed.
-            let result: Result<(), String> = async {
-                let bytes = update.download(|_, _| {}, || {}).await.map_err(|_| {
-                    "Update could not be downloaded or signature-verified".to_string()
-                })?;
-                if let Some(key) = PQ_UPDATE_PUBKEY {
-                    verify_pq_update(
-                        key,
-                        &update.version,
-                        &update.download_url,
-                        &update.raw_json,
-                        &bytes,
-                    )?;
-                }
-                update
-                    .install(&bytes)
-                    .map_err(|_| "Update could not be installed".to_string())
-            }
-            .await;
+            let result = install_update(&update, PQ_UPDATE_PUBKEY).await;
             INSTALLING.store(false, Ordering::Release);
             result?;
             app.restart();
@@ -1610,28 +1617,50 @@ mod tests {
             json!({"version": "1.2.3", "platforms": {"linux-x86_64": entry}})
         };
         let ok = |manifest: &Value, version: &str, bytes: &[u8]| {
-            verify_pq_update(&public, version, &url, manifest, bytes)
+            verify_pq_update(&public, version, "linux-x86_64", &url, manifest, bytes)
         };
         assert!(ok(&manifest(Some(&signature)), "1.2.3", bytes).is_ok());
+        assert!(verify_pq_update(
+            &public,
+            "1.2.3",
+            "darwin-aarch64",
+            &url,
+            &manifest(Some(&signature)),
+            bytes
+        )
+        .is_err());
         // A feed that drops the signature cannot downgrade a build that requires it.
         assert!(ok(&manifest(None), "1.2.3", bytes).is_err());
         // Wrong version, tampered package, a different download URL, or another key: all refused.
         assert!(ok(&manifest(Some(&signature)), "1.2.4", bytes).is_err());
         assert!(ok(&manifest(Some(&signature)), "1.2.3", b"tampered").is_err());
         let other: Url = "https://updates.example/other".parse().unwrap();
-        assert!(
-            verify_pq_update(&public, "1.2.3", &other, &manifest(Some(&signature)), bytes).is_err()
-        );
+        assert!(verify_pq_update(
+            &public,
+            "1.2.3",
+            "linux-x86_64",
+            &other,
+            &manifest(Some(&signature)),
+            bytes
+        )
+        .is_err());
         let stranger = bridge_pqsig::SecretKey::generate()
             .unwrap()
             .public()
             .encode();
-        assert!(
-            verify_pq_update(&stranger, "1.2.3", &url, &manifest(Some(&signature)), bytes).is_err()
-        );
+        assert!(verify_pq_update(
+            &stranger,
+            "1.2.3",
+            "linux-x86_64",
+            &url,
+            &manifest(Some(&signature)),
+            bytes
+        )
+        .is_err());
         assert!(verify_pq_update(
             "not a key",
             "1.2.3",
+            "linux-x86_64",
             &url,
             &manifest(Some(&signature)),
             bytes
