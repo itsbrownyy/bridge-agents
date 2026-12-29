@@ -291,9 +291,9 @@ changes on https://shop.example/:
 
 - Pages load only over http and https, and `fetch` rules in `policy.toml` block pages even when a link leads there.
 - Services on this computer or your network (localhost, `192.168.x.x`, `.local` and so on) need your approval, once per site per conversation, unless a rule allows them, for example `effect = "fetch"`, `target = "http://localhost:3000/**"`, `decision = "allow"` for a dev server. This keeps an injected page from steering the agent into Bridge's own web interface or your router. The runtime's own port is always refused. The same rule applies to `web.fetch` and `web.request`.
-- State-changing requests (POST, PUT, DELETE) that an agent action starts are paused at the network layer and decided by the same policy, taint and approvals as `web.request`. A request counts as action-started if it's a form submission, carries the action's user gesture, or goes to the page's own site. Once a conversation has read the web, that means one approval per site per conversation. A prompt-injected page can't submit anything without your approval.
+- During an agent action, intercepted state-changing requests such as POST, PUT and DELETE go through the send policy, including cross-site requests and requests without a user gesture. Approving a navigation does not approve a submission.
+- Bridge blocks these requests between actions, including delayed submissions after the page settles. During sign-in takeover, Chromium must report a user gesture for a submission to proceed. This can prevent background saves or sign-ins on some sites.
 - Secrets typed with `secret("name")` go only to that secret's sites and are recorded as dots.
-- Background page traffic that an agent action didn't start isn't gated. Value-level taint tracking comes after 1.0.
 
 **Trajectories and selectors.**
 
