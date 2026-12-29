@@ -115,5 +115,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install cargo-audit --locked --version 0.23.0
       - run: cargo audit --file native/Cargo.lock
-      - run: cargo audit --file apps/bridge/src-tauri/Cargo.lock
+      - name: Audit desktop dependencies
+        working-directory: apps/bridge/src-tauri
+        run: |
+          # keyring's optional async backend puts zbus 4 in the lockfile even though
+          # Bridge uses the sync backend. Require proof it is absent on every target.
+          if ! cargo audit --file Cargo.lock; then
+            cargo audit --no-fetch --json --file Cargo.lock > audit.json || test "$?" = 1
+            jq -e '.vulnerabilities.list | map([.advisory.id, .package.name, .package.version])
+              == [["RUSTSEC-2026-0724", "zbus", "4.4.0"]]' audit.json
+            cargo tree --locked --target all --invert zbus@4.4.0 > affected.txt
+            test ! -s affected.txt
+            echo "::warning::RUSTSEC-2026-0724 affects lockfile-only zbus 4.4.0. No target builds it."
+          fi
       - run: cargo audit --file crates/bridge-pqsig/Cargo.lock
