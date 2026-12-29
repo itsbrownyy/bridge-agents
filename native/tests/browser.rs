@@ -481,6 +481,42 @@ async fn injected_pages_cannot_submit_without_approval() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn failed_typing_keeps_vault_values_out_of_the_journal() {
+    if !have_browser() {
+        return;
+    }
+    let (port, _, _) = site();
+    let r = rig("");
+    let marker = uuid::Uuid::new_v4().to_string();
+    let vault = r.dir.path().join("home/secrets");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(
+        vault.join("vault.toml"),
+        format!("[login]\nvalue='{marker}'\nhosts=['127.0.0.1']"),
+    )
+    .unwrap();
+    let (_, events) = r.cells(
+        &[format!(
+            "browser.open('http://127.0.0.1:{port}/login'); return browser.act([{{type: [{{text: 'Sign in', role: 'button'}}, secret('login')]}}])"
+        )],
+        |_| Some("once"),
+    ).await;
+    let step = events
+        .iter()
+        .find(|(kind, data)| kind == "browser.step" && data["ok"] == false)
+        .expect("typing into a button should fail");
+    assert!(
+        !step.1.to_string().contains(&marker),
+        "password in browser.step"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|(_, data)| data.to_string().contains(&marker))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unsafe_urls_and_policy_denials_are_refused() {
     if !have_browser() {
         return;

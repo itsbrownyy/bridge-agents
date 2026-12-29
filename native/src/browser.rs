@@ -1222,11 +1222,19 @@ impl AgentBrowser {
             {
                 outcome = Err(e);
             }
+            // A failed action may never have resolved its target, so we cannot
+            // tell whether it was a password field. Never record raw typing input.
+            let recorded = match &outcome {
+                Ok(data) => data.clone(),
+                Err(_) if action.get("type").is_some() => json!({"type": "•••"}),
+                Err(_) if action.get("fill").is_some() => json!({"fill": "•••"}),
+                Err(_) => action.clone(),
+            };
             let step = json!({
                 "agent": self.agent,
                 "tab": tab,
                 "url": url_before,
-                "action": outcome.as_ref().map(|d| d.clone()).unwrap_or_else(|_| action.clone()),
+                "action": recorded,
                 "ok": outcome.is_ok(),
                 "error": outcome.as_ref().err().map(|e| format!("{e:#}")),
                 "urlAfter": self.current_url(tab),
@@ -1237,7 +1245,7 @@ impl AgentBrowser {
                 Ok(d) => done.push(d),
                 Err(e) => {
                     failed =
-                        Some(json!({ "index": i, "action": action, "error": format!("{e:#}") }));
+                        Some(json!({ "index": i, "action": recorded, "error": format!("{e:#}") }));
                     break;
                 }
             }
