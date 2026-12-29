@@ -198,18 +198,20 @@ pub fn risky(label: &str) -> bool {
 
 /// Whether a `computer` gate target (`desktop App: click "Send"`) names a risky action.
 pub fn risky_target(target: &str) -> bool {
-    let Some((_, rest)) = target.split_once(": ") else {
-        return false;
-    };
-    match rest.split_once('"') {
-        Some((verb, label)) => {
-            matches!(
-                verb.trim(),
-                "click" | "dblclick" | "tripleclick" | "press enter on"
-            ) && risky(label.trim_end_matches('"'))
-        }
-        None => false,
-    }
+    // Both the window title and the label can contain ": ". Look for the
+    // action delimiter together with its verb and opening quote.
+    [
+        ": click \"",
+        ": dblclick \"",
+        ": tripleclick \"",
+        ": press enter on \"",
+    ]
+    .iter()
+    .any(|prefix| {
+        target
+            .split_once(prefix)
+            .is_some_and(|(_, label)| risky(label))
+    })
 }
 
 // ---------------- backends ----------------
@@ -2994,6 +2996,15 @@ mod tests {
         assert_eq!(keysym_for_char('é'), 0xe9);
         assert_eq!(keysym_for_char('€'), 0x0100_20ac);
         assert_eq!(key_name(0xff0d), "Enter");
+    }
+
+    #[test]
+    fn risky_actions_in_windows_with_colons() {
+        assert!(risky_target(r#"desktop Mail: Draft: click "Send""#));
+        assert!(risky_target(
+            r#"screen Mail: Draft: dblclick "Confirm: Send""#
+        ));
+        assert!(!risky_target(r#"desktop Mail: Draft: type into "Send to""#));
     }
 
     #[test]
