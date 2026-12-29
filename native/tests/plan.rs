@@ -323,6 +323,7 @@ async fn plan_mode_survives_steers_stop_and_restart() {
     r.engine
         .submit_interactive(&s, "/plan plan the cleanup", &[])
         .unwrap();
+    assert!(r.engine.submit_interactive(&s, "/plan off", &[]).is_err());
     // A steer arrives while the plan turn runs; the turn is then stopped.
     tokio::time::sleep(Duration::from_millis(300)).await;
     r.engine
@@ -438,4 +439,48 @@ async fn provider_native_calls_and_routine_triggers_are_refused_in_plan_mode() {
         r.engine.journal.runs(&routine.id, 10).unwrap().is_empty(),
         "the routine never ran"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_inspections_and_leaving_without_approval() {
+    let r = rig();
+    r.script(json!([
+        {"code": r#"
+            const denied = [];
+            for (const cmd of ["cat ../home/runtime.toml", "ls; touch bad", "pwd > bad", "cat $(touch bad)", "ls | sh", "cat -"]) {
+                try { sh(cmd); } catch { denied.push(cmd); }
+            }
+            try { sh("pwd", {env: {X: "bad"}}); } catch { denied.push("env"); }
+            plan.set(["do not run"]);
+            return [sh("pwd").out.trim(), sh("ls").out, sh("cat notes.txt").out, denied.length];
+        "#},
+        {"text": "Waiting."},
+        {"code": "fs.write('next.txt','ok')"},
+        {"text": "Done."}
+    ]));
+    let s = r.engine.journal.create_session("a").unwrap().id;
+    assert_eq!(r.send(&s, "/plan inspect").await, "turn.done");
+    let results = r.results(&s);
+    let result = content(&results[0]);
+    let inspected: Value =
+        serde_json::from_str(result.split_once("[returned] ").unwrap().1).unwrap();
+    assert_eq!(
+        inspected,
+        json!([r.ws.canonicalize().unwrap(), "notes.txt\n", "see a.txt", 7])
+    );
+    assert!(!r.ws.join("bad").exists());
+    assert!(
+        r.engine
+            .submit_interactive(&s, "/plan off", &[json!({})])
+            .is_err()
+    );
+    let before = std::fs::read(&r.log).unwrap();
+    assert_eq!(r.send(&s, "/plan off").await, "turn.done");
+    assert_eq!(std::fs::read(&r.log).unwrap(), before);
+    assert!(!plan::active_in(&r.engine.journal, &s).unwrap());
+    assert!(!r.events(&s).iter().any(|e| e.kind == "plan.approved"));
+    assert!(r.engine.submit_interactive(&s, "/approve", &[]).is_err());
+    assert_eq!(r.send(&s, "write next.txt").await, "turn.done");
+    assert!(r.last_request().contains("without approving the plan"));
+    assert!(r.ws.join("next.txt").exists());
 }

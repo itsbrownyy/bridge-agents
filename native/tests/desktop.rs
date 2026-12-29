@@ -202,6 +202,7 @@ async fn a_desktop_task_uses_accessibility_and_diffs() {
     );
     assert!(view.contains("] password text \"Password\""), "{view}");
     assert!(view.contains("] button \"Save\""), "{view}");
+    assert!(res[1]["undoError"].as_str().unwrap().contains("desktop"));
     let act = returned(&res[1]);
     assert_eq!(act["ok"], true, "{act}");
     let diff = act["view"].as_str().unwrap();

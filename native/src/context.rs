@@ -366,6 +366,7 @@ pub fn messages_for(events: &[Event], fold_seq: i64, model: Option<&str>) -> Vec
     let mut out: Vec<Msg> = Vec::new();
     // The plan the user just approved, for the message that follows it.
     let mut approved: Option<&serde_json::Value> = None;
+    let mut left_plan = false;
     let mut pending: Vec<String> = Vec::new(); // call ids still waiting for a result
     // Provider-native computer calls need their results marked the same way.
     let mut toolsets: std::collections::HashMap<String, String> = Default::default();
@@ -385,6 +386,7 @@ pub fn messages_for(events: &[Event], fold_seq: i64, model: Option<&str>) -> Vec
     };
     for e in events.iter().filter(|e| !is_command(e)) {
         match e.kind.as_str() {
+            "plan.mode" => left_plan = e.data["on"] == false,
             "plan.approved" => approved = Some(&e.data),
             "user.message" => {
                 flush(&mut out, &mut pending, &toolsets);
@@ -404,6 +406,10 @@ pub fn messages_for(events: &[Event], fold_seq: i64, model: Option<&str>) -> Vec
                 // Plan mode rides on the message, so the cached prefix never changes.
                 if e.data["mode"] == "plan" {
                     text = format!("{}\n\n{text}", crate::plan::MODE_NOTE);
+                } else if std::mem::take(&mut left_plan) {
+                    text = format!(
+                        "[The user exited plan mode without approving the plan. Do not carry it out.]\n\n{text}"
+                    );
                 } else if let Some(a) = approved.take() {
                     text = format!(
                         "[The user approved plan v{}: carry it out now; changes are allowed again. Check steps off with plan.done.]\n{}\n\n{text}",

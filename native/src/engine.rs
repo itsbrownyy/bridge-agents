@@ -119,7 +119,7 @@ pub const COMMANDS: &[[&str; 2]] = &[
     ],
     [
         "plan",
-        "Plan first: the agent only looks and writes a plan; nothing changes until you /approve",
+        "Inspect and plan first. Use /approve to proceed or /plan off to leave",
     ],
     [
         "approve",
@@ -894,6 +894,33 @@ impl Engine {
         }
         match crate::plan::command(text) {
             Some(crate::plan::Command::Plan(task)) => self.enter_plan(session, &task, attachments),
+            Some(crate::plan::Command::Off) => {
+                anyhow::ensure!(attachments.is_empty(), "send /plan off without attachments");
+                let running = self.running.lock().unwrap();
+                let _lease = self.claim_idle(session, &running)?.context(
+                    "the agent is still working; wait or stop it before leaving plan mode",
+                )?;
+                anyhow::ensure!(
+                    crate::plan::active_in(&self.journal, session)?,
+                    "plan mode is already off"
+                );
+                // No model turn: leaving a plan must never execute the pending task.
+                let receipt = json!({
+                    "text": "Plan mode is off. The plan was not approved.",
+                    "command": "plan.off", "calls": []
+                });
+                self.journal.append_message_events(
+                    session,
+                    [
+                        ("plan.mode", json!({"on": false})),
+                        ("user.message", json!({"text": text, "command": "plan.off"})),
+                        ("assistant.message", receipt),
+                    ],
+                    "turn.done",
+                    json!({}),
+                )?;
+                Ok(())
+            }
             Some(crate::plan::Command::Approve(note)) => {
                 let text = if note.is_empty() {
                     "Go ahead with the plan."

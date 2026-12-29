@@ -631,7 +631,7 @@ async fn chat(config: Config, args: &[String]) -> Result<()> {
                 eprintln!("\x1b[2m{}\x1b[0m", bridge_native::plan::checklist(&e.data))
             }
             "plan.mode" if e.data["on"] == true => eprintln!(
-                "\x1b[2m◇ plan mode: the agent only looks; send /approve to let it carry out the plan\x1b[0m"
+                "\x1b[2m◇ plan mode: the agent only looks; send /approve to proceed or /plan off to leave\x1b[0m"
             ),
             "plan.approved" => eprintln!("\x1b[2m◆ plan v{} approved\x1b[0m", e.data["v"]),
             "governor.route" => {
@@ -644,6 +644,9 @@ async fn chat(config: Config, args: &[String]) -> Result<()> {
                 e.data["handle"].as_str().unwrap_or("")
             ),
             "assistant.message" => {
+                if e.data["command"] == "plan.off" {
+                    print!("{}", e.data["text"].as_str().unwrap_or_default());
+                }
                 if !e.data["text"].as_str().unwrap_or("").is_empty() {
                     println!();
                 }

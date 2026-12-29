@@ -70,13 +70,17 @@ impl Checkpoints {
         })
     }
 
-    pub(crate) fn lock_workspace(&self, wait: bool) -> Result<FileLock> {
+    pub(crate) fn lock_workspace(
+        &self,
+        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<FileLock> {
         let lock = lock_file(&self.workspace_lock)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Undo fails fast. Writes wait for the command to finish, but Stop must still work.
         loop {
             match lock.0.try_lock() {
                 Ok(()) => return Ok(lock),
-                Err(TryLockError::WouldBlock) if wait && std::time::Instant::now() < deadline => {
+                Err(TryLockError::WouldBlock) if let Some(cancel) = cancel => {
+                    anyhow::ensure!(!*cancel.borrow(), "the turn was stopped");
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(TryLockError::WouldBlock) => {
@@ -179,7 +183,7 @@ impl Checkpoints {
         changes: &[FileChange],
         finish: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let _workspace = self.lock_workspace(false)?;
+        let _workspace = self.lock_workspace(None)?;
         let _repo = self.lock_repo()?;
         let mut prepared = Vec::with_capacity(changes.len());
         for change in changes {
@@ -212,7 +216,16 @@ impl Checkpoints {
         }
         let mut applied = 0;
         let outcome = (|| {
-            for (path, before, _) in &prepared {
+            for ((path, before, _), change) in prepared.iter().zip(changes) {
+                // A background app can still write after its tool call ends. Recheck
+                // after preparing all blobs, immediately before replacing each file.
+                anyhow::ensure!(
+                    path.parent()
+                        .is_some_and(|p| p.canonicalize().is_ok_and(|real| real == p))
+                        && self.version(path, false)?.as_ref() == Some(&change.after),
+                    "Undo conflict: {} changed since this step",
+                    change.path
+                );
                 match before {
                     Some(file) => fs::rename(&file.0, path),
                     None => fs::remove_file(path),
@@ -224,7 +237,11 @@ impl Checkpoints {
         })();
         if let Err(e) = &outcome {
             let mut failed = Vec::new();
-            for (path, _, after) in prepared[..applied].iter().rev() {
+            for ((path, _, after), change) in prepared[..applied].iter().zip(changes).rev() {
+                if !self.version(path, false).is_ok_and(|v| v == change.before) {
+                    failed.push(format!("{} changed during Undo", path.display()));
+                    continue;
+                }
                 if let Err(error) = fs::rename(&after.0, path) {
                     failed.push(format!("{}: {error}", path.display()));
                 }
@@ -331,6 +348,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_locks_exclude_undo_and_writes_wait_until_stopped_or_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let cp = Checkpoints::new(dir.path(), "agent", dir.path()).unwrap();
+        let tool = cp.lock_command().unwrap();
+        assert!(
+            cp.restore(&[], || Ok(()))
+                .unwrap_err()
+                .to_string()
+                .contains("busy")
+        );
+        let (stop, cancel) = tokio::sync::watch::channel(false);
+        stop.send(true).unwrap();
+        assert!(
+            cp.lock_workspace(Some(&cancel))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("stopped")
+        );
+        stop.send(false).unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| cp.lock_workspace(Some(&cancel)).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(5100));
+            assert!(!waiting.is_finished());
+            drop(tool);
+            waiting.join().unwrap();
+        });
+    }
+
+    #[test]
     fn restores_exact_bytes_and_rolls_back_if_the_receipt_fails() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
@@ -356,7 +403,20 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(&path).unwrap(), b"new\n");
-        cp.restore(&[change], || Ok(())).unwrap();
+        cp.restore(std::slice::from_ref(&change), || Ok(()))
+            .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"old\r\n");
+        fs::write(&path, b"new\n").unwrap();
+        let result = cp.restore(&[change], || -> Result<()> {
+            fs::write(&path, b"external write")?;
+            bail!("journal unavailable")
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("changed during Undo")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"external write");
     }
 }

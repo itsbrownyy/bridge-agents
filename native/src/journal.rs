@@ -419,18 +419,18 @@ impl Journal {
         self.append_message_events(session, None, kind, data)
     }
 
-    /// Optionally records a plan switch in the same transaction as its user message.
-    pub(crate) fn append_message_events(
+    /// Commit command events and their final message together.
+    pub(crate) fn append_message_events<'a>(
         &self,
         session: &str,
-        before: Option<(&str, Value)>,
-        kind: &str,
+        before: impl IntoIterator<Item = (&'a str, Value)>,
+        kind: &'a str,
         data: Value,
     ) -> Result<Event> {
         let at = now();
         let mut db = self.db();
         let tx = db.transaction()?;
-        let mut events = Vec::with_capacity(1 + usize::from(before.is_some()));
+        let mut events = Vec::new();
         for (kind, data) in before.into_iter().chain([(kind, data)]) {
             tx.execute(
                 "INSERT INTO events (session, kind, data, at) VALUES (?1, ?2, ?3, ?4)",

@@ -193,7 +193,7 @@ async fn stdio_mcp_server_is_a_lazy_namespace() {
         .turn(
             "add 2 and 3",
             json!([
-                { "code": "const t = mcp.tools('calc'); let wrong; try { use('calc').tool({}) } catch (e) { wrong = e.message } return [t[0].params, use('calc').add({a: 2, b: 3}), wrong]" },
+                { "code": "fs.write('mixed.txt', 'test'); const t = mcp.tools('calc'); let wrong; try { use('calc').tool({}) } catch (e) { wrong = e.message } return [t[0].params, use('calc').add({a: 2, b: 3}), wrong]" },
                 // MCP results count as untrusted, so the next call asks first.
                 { "code": "return use('calc').add({a: 1, b: 1})" },
             ]),
@@ -201,6 +201,9 @@ async fn stdio_mcp_server_is_a_lazy_namespace() {
         )
         .await;
     let out = results(&events);
+    let mixed = &events.iter().find(|(k, _)| k == "cell.result").unwrap().1;
+    assert!(mixed["checkpoint"].is_null());
+    assert!(mixed["undoError"].as_str().unwrap().contains("MCP"));
     assert!(out[0].contains("{a: number, b: number}"), "{}", out[0]);
     assert!(out[0].contains("\"sum\":5"), "{}", out[0]);
     assert!(
