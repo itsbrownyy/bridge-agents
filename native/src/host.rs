@@ -2625,7 +2625,19 @@ impl CellHost {
                     if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                         continue;
                     }
-                    let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                    // A readable directory may contain protected or policy-denied files.
+                    let Some(raw) = entry.path().to_str() else {
+                        continue;
+                    };
+                    let Ok(path) = self.gate.read_path(raw) else {
+                        continue;
+                    };
+                    if path != root
+                        && self.authorize(Effect::Read, &path.to_string_lossy(), "Search a file").is_err()
+                    {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&path) else {
                         continue;
                     };
                     for (i, line) in text.lines().enumerate() {
