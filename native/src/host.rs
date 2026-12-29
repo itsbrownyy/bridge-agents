@@ -3115,7 +3115,7 @@ pub fn html_to_text(html: &str) -> (String, String) {
         .map(|c| decode_entities(c[1].trim()))
         .unwrap_or_default();
     let mut s = regex::Regex::new(
-        r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\s*(script|style|noscript|svg|head)\s*>",
+        r"(?is)<(script|style|noscript|svg|head)(?:\s[^>]*)?>.*?</\s*(script|style|noscript|svg|head)\s*>",
     )
     .unwrap()
     .replace_all(html, " ")
@@ -3180,6 +3180,14 @@ fn parse_ddg(body: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_header_keeps_the_article_before_a_script() {
+        let (_, text) = html_to_text(
+            "<header class='top'>News</header><article>Story</article><script>hidden()</script>",
+        );
+        assert_eq!(text, "News Story");
+    }
 
     #[test]
     fn html_text_drops_scripts_and_keeps_title() {
