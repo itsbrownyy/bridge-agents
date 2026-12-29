@@ -287,7 +287,7 @@ pub fn merge(mut r: Routine, v: &Value, owner: bool) -> Result<Routine> {
         r.enabled = x;
     }
     if let Some(w) = o.get("watch") {
-        r.watch = if w.is_null() {
+        let watch: Option<Watch> = if w.is_null() {
             None
         } else {
             Some(
@@ -295,6 +295,14 @@ pub fn merge(mut r: Routine, v: &Value, owner: bool) -> Result<Routine> {
                     .context("watch is {url}, {file}, {check} or {webhook: true}")?,
             )
         };
+        if r.trusted
+            && !owner
+            && watch.as_ref().and_then(|w| w.check.as_ref())
+                != r.watch.as_ref().and_then(|w| w.check.as_ref())
+        {
+            bail!("only the user can change a trusted routine's check script, in Bridge");
+        }
+        r.watch = watch;
     }
     Ok(r)
 }
@@ -442,6 +450,22 @@ mod tests {
         assert_eq!(routines.list().len(), 3);
         routines.delete("price", "test").unwrap();
         assert_eq!(routines.list().len(), 2);
+    }
+
+    #[test]
+    fn trusted_watch_code_is_owner_only() {
+        let trusted = Routine {
+            trusted: true,
+            ..Default::default()
+        };
+        let patch = json!({"watch":{"check":"return true"}});
+        assert!(merge(trusted.clone(), &patch, false).is_err());
+        let saved = merge(trusted, &patch, true).unwrap();
+        assert!(merge(saved.clone(), &patch, false).is_ok());
+        let change = json!({"watch":{"check":"return false"}});
+        assert!(merge(saved.clone(), &change, false).is_err());
+        assert!(merge(saved, &change, true).is_ok());
+        assert!(merge(Routine::default(), &change, false).is_ok());
     }
 
     #[test]
