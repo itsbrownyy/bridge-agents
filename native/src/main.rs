@@ -668,17 +668,23 @@ async fn chat(config: Config, args: &[String]) -> Result<()> {
                         .map(|r| format!("\n  {r}"))
                         .unwrap_or_default()
                 );
-                eprint!("  [{}] (Enter = {}): ", choices.join("/"), choices[0]);
+                let refusal = choices
+                    .iter()
+                    .find(|c| matches!(c.as_str(), "deny" | "undo" | "cancel"))
+                    .context("approval has no refusal option")?
+                    .clone();
+                eprint!("  [{}] (Enter = {refusal}): ", choices.join("/"));
                 let _ = std::io::stderr().flush();
                 let (engine, id) = (engine.clone(), d["id"].as_str().unwrap_or("").to_string());
                 std::thread::spawn(move || {
                     let mut line = String::new();
-                    let _ = std::io::stdin().read_line(&mut line);
-                    let pick = line.trim();
-                    let choice = choices
-                        .iter()
-                        .find(|c| !pick.is_empty() && c.starts_with(pick))
-                        .unwrap_or(&choices[0]);
+                    let choice = match std::io::stdin().read_line(&mut line) {
+                        Ok(n) if n > 0 => choices
+                            .iter()
+                            .find(|c| c.eq_ignore_ascii_case(line.trim()))
+                            .unwrap_or(&refusal),
+                        _ => &refusal,
+                    };
                     let _ = engine.approvals.answer(&id, choice);
                 });
             }

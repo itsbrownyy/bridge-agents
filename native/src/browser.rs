@@ -121,7 +121,7 @@ pub fn find_chromium(configured: Option<&str>) -> Option<PathBuf> {
     .find(|p| p.exists())
 }
 
-/// A state-changing request paused for the gate.
+/// A request paused for navigation approval, send approval, or both.
 #[derive(Debug, Clone)]
 struct Paused {
     session: String,
@@ -129,9 +129,8 @@ struct Paused {
     method: String,
     url: String,
     kind: String,
-    body: String,
-    /// `Fetch` for opening a private-network page, `Send` for state-changing requests.
-    effect: Effect,
+    ask_fetch: bool,
+    state_changing: bool,
 }
 
 #[derive(Default, Debug)]
@@ -161,13 +160,15 @@ struct Shared {
     /// Set while an agent action runs: state-changing requests go here for a decision.
     gate: Option<mpsc::UnboundedSender<Paused>>,
     downloads: Vec<Value>,
-    /// Requests that carried a user gesture (from the action), by network id.
+    /// Direct user gestures during takeover, by network id.
     gestures: HashSet<String>,
 }
 
 pub struct AgentBrowser {
     pub agent: String,
     pub headed: bool,
+    /// Only a user takeover permits direct interaction outside an agent action.
+    takeover: bool,
     cdp: Arc<Cdp>,
     child: Mutex<Option<tokio::process::Child>>,
     shared: Arc<Mutex<Shared>>,
@@ -216,12 +217,13 @@ impl Browsers {
         if let Some(b) = map.get(agent)
             && b.cdp.alive()
         {
+            if b.takeover {
+                bail!("the user is controlling this browser");
+            }
             b.touch();
             return Ok(b.clone());
         }
-        let b = self
-            .launch(agent, workspace, !self.config.headless, &[])
-            .await?;
+        let b = self.launch(agent, workspace, false, &[]).await?;
         map.insert(agent.to_string(), b.clone());
         Ok(b)
     }
@@ -230,9 +232,14 @@ impl Browsers {
         &self,
         agent: &str,
         workspace: &Path,
-        headed: bool,
+        takeover: bool,
         urls: &[String],
     ) -> Result<Arc<AgentBrowser>> {
+        let headed = if takeover {
+            std::env::var_os("BRIDGE_NATIVE_HEADLESS").is_none()
+        } else {
+            !self.config.headless
+        };
         let bin = find_chromium(self.config.path.as_deref()).context(
             "no Chromium-based browser found; install Chromium or Chrome, or set [browser] path in runtime.toml",
         )?;
@@ -305,6 +312,7 @@ impl Browsers {
         let b = Arc::new(AgentBrowser {
             agent: agent.to_string(),
             headed,
+            takeover,
             cdp: cdp.clone(),
             child: Mutex::new(Some(child)),
             shared: Arc::default(),
@@ -364,15 +372,13 @@ impl Browsers {
         Ok(b)
     }
 
-    /// Restarts an agent's browser with or without a window, keeping its tabs' pages.
+    /// Restarts the browser for user takeover or agent control, keeping the open pages.
     pub async fn relaunch(
         &self,
         agent: &str,
         workspace: &Path,
-        headed: bool,
+        takeover: bool,
     ) -> Result<Arc<AgentBrowser>> {
-        // Tests (and machines without a screen) keep the takeover browser headless.
-        let headed = headed && std::env::var_os("BRIDGE_NATIVE_HEADLESS").is_none();
         let mut map = self.agents.lock().await;
         let urls: Vec<String> = match map.remove(agent) {
             Some(b) => {
@@ -390,7 +396,7 @@ impl Browsers {
             }
             None => vec![],
         };
-        let b = self.launch(agent, workspace, headed, &urls).await?;
+        let b = self.launch(agent, workspace, takeover, &urls).await?;
         map.insert(agent.to_string(), b.clone());
         Ok(b)
     }
@@ -622,12 +628,12 @@ impl AgentBrowser {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => break,
                 };
-                me.on_event(e).await;
+                me.on_event(e);
             }
         });
     }
 
-    async fn on_event(self: &Arc<Self>, e: Event) {
+    fn on_event(self: &Arc<Self>, e: Event) {
         let p = &e.params;
         match e.method.as_str() {
             "Target.targetCreated" | "Target.targetInfoChanged" => {
@@ -705,7 +711,7 @@ impl AgentBrowser {
                 let id = p["requestId"].as_str().unwrap_or("").to_string();
                 let kind = p["type"].as_str().unwrap_or("");
                 let mut s = self.shared.lock().unwrap();
-                if p["hasUserGesture"].as_bool() == Some(true) {
+                if self.takeover && p["hasUserGesture"] == true {
                     s.gestures.insert(id.clone());
                 }
                 if matches!(kind, "Document" | "XHR" | "Fetch")
@@ -718,6 +724,7 @@ impl AgentBrowser {
                 let Some(session) = &e.session else { return };
                 let id = p["requestId"].as_str().unwrap_or("");
                 let mut s = self.shared.lock().unwrap();
+                s.gestures.remove(id);
                 if let Some(t) = s.tabs.iter_mut().find(|t| &t.session == session) {
                     t.inflight.remove(id);
                 }
@@ -762,15 +769,14 @@ impl AgentBrowser {
                     }
                 }
             }
-            "Fetch.requestPaused" => self.on_paused(e).await,
+            "Fetch.requestPaused" => self.on_paused(e),
             _ => {}
         }
     }
 
-    /// The network-level gate. GETs always continue (after the policy's fetch rules for
-    /// top-level pages). State-changing requests started during an agent action go to the
-    /// action for a decision; background requests continue.
-    async fn on_paused(self: &Arc<Self>, e: Event) {
+    /// A timer or cross-site script can submit without a gesture. Require a live
+    /// decision channel for every agent submission, even after the page settles.
+    fn on_paused(&self, e: Event) {
         let Some(session) = e.session.clone() else {
             return;
         };
@@ -779,7 +785,6 @@ impl AgentBrowser {
         let method = p["request"]["method"].as_str().unwrap_or("GET").to_string();
         let url = p["request"]["url"].as_str().unwrap_or("").to_string();
         let kind = p["resourceType"].as_str().unwrap_or("Other").to_string();
-        let network_id = p["networkId"].as_str().unwrap_or("").to_string();
         let blocked = |reason: &str| json!({"requestId": id, "errorReason": reason});
         // Only http(s) and the browser's own pages; file:, javascript: and others never load.
         if kind == "Document"
@@ -796,19 +801,9 @@ impl AgentBrowser {
                 .send(Some(&session), "Fetch.failRequest", blocked("AccessDenied"));
             return;
         }
-        if kind == "Document" {
-            // A broken policy.toml blocks page loads (only reads are allowed until it is fixed)
-            // instead of letting them through unchecked.
-            let Ok(policy) = Policy::load(&self.home) else {
-                self.cdp.send(
-                    Some(&session),
-                    "Fetch.failRequest",
-                    blocked("BlockedByClient"),
-                );
-                return;
-            };
-            match policy.decide(&self.agent, Effect::Fetch, &url) {
-                Decision::Deny => {
+        let ask_fetch = if kind == "Document" {
+            match Policy::load(&self.home).map(|p| p.decide(&self.agent, Effect::Fetch, &url)) {
+                Err(_) | Ok(Decision::Deny) => {
                     self.cdp.send(
                         Some(&session),
                         "Fetch.failRequest",
@@ -816,34 +811,19 @@ impl AgentBrowser {
                     );
                     return;
                 }
-                // A page on this computer or network: ask, if an agent action led there.
-                Decision::Ask => {
-                    let gate = self.shared.lock().unwrap().gate.clone();
-                    match gate {
-                        Some(tx) => {
-                            let _ = tx.send(Paused {
-                                session,
-                                id,
-                                method,
-                                url,
-                                kind,
-                                body: String::new(),
-                                effect: Effect::Fetch,
-                            });
-                        }
-                        None => self.cdp.send(
-                            Some(&session),
-                            "Fetch.failRequest",
-                            blocked("BlockedByClient"),
-                        ),
-                    }
-                    return;
-                }
-                _ => {}
+                Ok(Decision::Ask) => true,
+                _ => false,
             }
-        }
+        } else {
+            false
+        };
         let state_changing = !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
-        if !state_changing {
+        let shared = self.shared.lock().unwrap();
+        let manual = self.takeover
+            && p["networkId"]
+                .as_str()
+                .is_some_and(|id| shared.gestures.contains(id));
+        if !ask_fetch && (!state_changing || manual) {
             self.cdp.send(
                 Some(&session),
                 "Fetch.continueRequest",
@@ -851,45 +831,27 @@ impl AgentBrowser {
             );
             return;
         }
-        // Did the agent's action start it? Form submissions always count; scripts count when
-        // they ran from the action's input (a user gesture) or talk to the page's own site.
-        let mut gesture = self.shared.lock().unwrap().gestures.contains(&network_id);
-        if !gesture && kind != "Document" {
-            for _ in 0..5 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                if self.shared.lock().unwrap().gestures.contains(&network_id) {
-                    gesture = true;
-                    break;
-                }
-            }
-        }
-        let same_site = p["request"]["isSameSite"].as_bool().unwrap_or(false);
-        let gate = self.shared.lock().unwrap().gate.clone();
-        let action_caused = kind == "Document" || gesture || same_site;
-        match gate {
-            Some(tx) if action_caused => {
-                let body: String = p["request"]["postData"]
-                    .as_str()
-                    .unwrap_or("")
-                    .chars()
-                    .take(300)
-                    .collect();
-                let _ = tx.send(Paused {
-                    session,
-                    id,
+        // Enqueue under the same lock used to detach the gate before its final drain.
+        if let Some(tx) = &shared.gate
+            && tx
+                .send(Paused {
+                    session: session.clone(),
+                    id: id.clone(),
                     method,
                     url,
                     kind,
-                    body,
-                    effect: Effect::Send,
-                });
-            }
-            _ => self.cdp.send(
-                Some(&session),
-                "Fetch.continueRequest",
-                json!({"requestId": id}),
-            ),
+                    ask_fetch,
+                    state_changing,
+                })
+                .is_ok()
+        {
+            return;
         }
+        self.cdp.send(
+            Some(&session),
+            "Fetch.failRequest",
+            blocked("BlockedByClient"),
+        );
     }
 
     async fn attach(self: &Arc<Self>, target: &str) -> Result<()> {
@@ -1116,27 +1078,33 @@ impl AgentBrowser {
     /// Asks the gate about one state-changing request, then lets it go or blocks it.
     async fn decide(&self, p: Paused, gate: &mut GateCtx<'_>) {
         let origin = origin_of(&p.url);
-        let (effect, target, title) = if p.effect == Effect::Fetch {
-            (
-                Effect::Fetch,
-                p.url.clone(),
-                format!("Open {origin} (a service on this computer or network)"),
-            )
-        } else {
-            (
-                Effect::Send,
-                origin.clone(),
-                format!(
-                    "Let the agent submit data to {} ({} {})",
-                    host_of(&p.url),
-                    p.method,
-                    p.kind.to_lowercase()
-                ),
-            )
-        };
         let gk = gate.gk.clone();
-        let decision =
-            tokio::task::spawn_blocking(move || gk.authorize(effect, &target, &title)).await;
+        let destination = origin.clone();
+        let summary = format!("{} {}", p.method, p.url);
+        let method = p.method.clone();
+        let decision = tokio::task::spawn_blocking(move || -> Result<()> {
+            if p.ask_fetch {
+                gk.authorize(
+                    Effect::Fetch,
+                    &p.url,
+                    &format!("Open {destination} (a service on this computer or network)"),
+                )?;
+            }
+            if p.state_changing {
+                gk.authorize(
+                    Effect::Send,
+                    &destination,
+                    &format!(
+                        "Let the agent submit data to {} ({} {})",
+                        host_of(&p.url),
+                        method,
+                        p.kind.to_lowercase()
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+        .await;
         let allowed = matches!(decision, Ok(Ok(_)));
         if allowed {
             self.cdp.send(
@@ -1144,7 +1112,7 @@ impl AgentBrowser {
                 "Fetch.continueRequest",
                 json!({"requestId": p.id}),
             );
-            gate.sent.push(format!("{} {}", p.method, p.url));
+            gate.sent.push(summary);
         } else {
             self.cdp.send(
                 Some(&p.session),
@@ -1158,7 +1126,6 @@ impl AgentBrowser {
             gate.blocked
                 .push(format!("{} {} blocked: {why}", p.method, origin));
         }
-        let _ = p.body;
     }
 
     /// Navigates the tab, inside the gate.
@@ -1222,11 +1189,19 @@ impl AgentBrowser {
             {
                 outcome = Err(e);
             }
+            // A failed action may never have resolved its target, so we cannot
+            // tell whether it was a password field. Never record raw typing input.
+            let recorded = match &outcome {
+                Ok(data) => data.clone(),
+                Err(_) if action.get("type").is_some() => json!({"type": "•••"}),
+                Err(_) if action.get("fill").is_some() => json!({"fill": "•••"}),
+                Err(_) => action.clone(),
+            };
             let step = json!({
                 "agent": self.agent,
                 "tab": tab,
                 "url": url_before,
-                "action": outcome.as_ref().map(|d| d.clone()).unwrap_or_else(|_| action.clone()),
+                "action": recorded,
                 "ok": outcome.is_ok(),
                 "error": outcome.as_ref().err().map(|e| format!("{e:#}")),
                 "urlAfter": self.current_url(tab),
@@ -1237,7 +1212,7 @@ impl AgentBrowser {
                 Ok(d) => done.push(d),
                 Err(e) => {
                     failed =
-                        Some(json!({ "index": i, "action": action, "error": format!("{e:#}") }));
+                        Some(json!({ "index": i, "action": recorded, "error": format!("{e:#}") }));
                     break;
                 }
             }

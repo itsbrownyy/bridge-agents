@@ -2625,7 +2625,19 @@ impl CellHost {
                     if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                         continue;
                     }
-                    let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                    // A readable directory may contain protected or policy-denied files.
+                    let Some(raw) = entry.path().to_str() else {
+                        continue;
+                    };
+                    let Ok(path) = self.gate.read_path(raw) else {
+                        continue;
+                    };
+                    if path != root
+                        && self.authorize(Effect::Read, &path.to_string_lossy(), "Search a file").is_err()
+                    {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&path) else {
                         continue;
                     };
                     for (i, line) in text.lines().enumerate() {
@@ -3115,7 +3127,7 @@ pub fn html_to_text(html: &str) -> (String, String) {
         .map(|c| decode_entities(c[1].trim()))
         .unwrap_or_default();
     let mut s = regex::Regex::new(
-        r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\s*(script|style|noscript|svg|head)\s*>",
+        r"(?is)<(script|style|noscript|svg|head)(?:\s[^>]*)?>.*?</\s*(script|style|noscript|svg|head)\s*>",
     )
     .unwrap()
     .replace_all(html, " ")
@@ -3180,6 +3192,14 @@ fn parse_ddg(body: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_header_keeps_the_article_before_a_script() {
+        let (_, text) = html_to_text(
+            "<header class='top'>News</header><article>Story</article><script>hidden()</script>",
+        );
+        assert_eq!(text, "News Story");
+    }
 
     #[test]
     fn html_text_drops_scripts_and_keeps_title() {

@@ -1539,6 +1539,20 @@ pub fn run() {
 mod tests {
     use super::*;
     #[test]
+    fn main_window_can_use_agent_transport() {
+        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let acl = context.runtime_authority_mut();
+        let missing: Vec<_> = ["agent_fetch", "agent_cancel", "forget_agent_credential"]
+            .into_iter()
+            .filter(|cmd| {
+                acl.resolve_access(cmd, "main", "main", &tauri::ipc::Origin::Local)
+                    .is_none()
+            })
+            .collect();
+        assert!(missing.is_empty(), "missing agent permissions: {missing:?}");
+    }
+
+    #[test]
     fn notification_text_is_one_short_line() {
         assert_eq!(
             notification_text("Bot\nFAKE: approve\r\u{7}x", 80),
